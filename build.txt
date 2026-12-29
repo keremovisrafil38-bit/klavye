@@ -1,0 +1,337 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: |
+          mkdir -p app
+          cat > app/build.gradle <<'SON_FAYL'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'az.sade.klaviatura'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "az.sade.klaviatura"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+          }
+          SON_FAYL
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'SON_FAYL'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <application android:label="Klaviatura" android:icon="@android:drawable/ic_menu_edit">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".KeyboardService" android:exported="true"
+                      android:label="Klaviatura" android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
+                      <meta-data android:name="android.view.im" android:resource="@xml/method"/>
+                  </service>
+              </application>
+          </manifest>
+          SON_FAYL
+          mkdir -p app/src/main/java/az/sade/klaviatura
+          cat > app/src/main/java/az/sade/klaviatura/KeyboardService.java <<'SON_FAYL'
+          package az.sade.klaviatura;
+
+          import android.content.SharedPreferences;
+          import android.graphics.drawable.GradientDrawable;
+          import android.inputmethodservice.InputMethodService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.*;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputConnection;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import java.util.Locale;
+
+          public class KeyboardService extends InputMethodService {
+              static final String[] THEME_NAMES = {"Açıq", "Tünd", "Mavi", "Çəhrayı", "Yaşıl"};
+              // fon, hərf düyməsi, xüsusi düymə, yazı
+              private static final int[][] THEMES = {
+                  {0xFFD1D4DB, 0xFFFFFFFF, 0xFFADB3BE, 0xFF000000},
+                  {0xFF1C1C1E, 0xFF636366, 0xFF3A3A3C, 0xFFFFFFFF},
+                  {0xFF0B2545, 0xFF1F5F99, 0xFF13406B, 0xFFFFFFFF},
+                  {0xFFF8D7E3, 0xFFFFFFFF, 0xFFEFA9C1, 0xFF4A1027},
+                  {0xFF12372A, 0xFF2F6B52, 0xFF1F4D3A, 0xFFFFFFFF}
+              };
+              private static final Locale AZ = new Locale("az");
+              private static final String[][] LETTERS = {
+                  {"q","ü","e","r","t","y","u","i","o","p","ö","ğ"},
+                  {"a","s","d","f","g","h","j","k","l","ı","ə"},
+                  {"z","x","c","v","b","n","m","ç","ş","w"}
+              };
+              private static final String[][] NUMBERS = {
+                  {"1","2","3","4","5","6","7","8","9","0"},
+                  {"-","/",":",";","(",")","₼","&","@","\""},
+                  {".",",","?","!","'","+","=","*","#","%"}
+              };
+              private static final String[][] EMOJI = {
+                  {"😀","😂","🤣","😊","😍","😘","😎","🤔"},
+                  {"😢","😭","😡","😴","🥳","😅","🙄","😉"},
+                  {"👍","👎","🙏","👏","💪","🔥","❤️","🎉"}
+              };
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private LinearLayout root;
+              private SharedPreferences prefs;
+              private int page = 0; // 0 hərf, 1 rəqəm, 2 emoji
+              private boolean shift = false, caps = false;
+              private long lastShift = 0;
+
+              private final Runnable repeatDelete = new Runnable() {
+                  @Override public void run() {
+                      delete();
+                      handler.postDelayed(this, 60);
+                  }
+              };
+
+              @Override
+              public View onCreateInputView() {
+                  prefs = getSharedPreferences("k", MODE_PRIVATE);
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  draw();
+                  return root;
+              }
+
+              @Override
+              public void onStartInputView(EditorInfo info, boolean restarting) {
+                  super.onStartInputView(info, restarting);
+                  page = 0;
+                  shift = false;
+                  caps = false;
+                  draw();
+              }
+
+              @Override
+              public void onFinishInputView(boolean finishing) {
+                  handler.removeCallbacks(repeatDelete);
+                  super.onFinishInputView(finishing);
+              }
+
+              private int[] theme() {
+                  return THEMES[prefs.getInt("theme", 0)];
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private void draw() {
+                  if (root == null) return;
+                  handler.removeCallbacks(repeatDelete);
+                  root.removeAllViews();
+                  root.setBackgroundColor(theme()[0]);
+                  root.setPadding(dp(2), dp(6), dp(2), dp(8));
+                  String[][] rows = page == 0 ? LETTERS : page == 1 ? NUMBERS : EMOJI;
+                  for (int r = 0; r < rows.length; r++) {
+                      LinearLayout row = newRow();
+                      if (r == 2 && page == 0) key(row, caps ? "⇪" : "⇧", 1.4f, !shift, this::toggleShift);
+                      for (String s : rows[r]) {
+                          final String out = page == 0 && (shift || caps) ? s.toUpperCase(AZ) : s;
+                          key(row, out, 1f, false, () -> type(out));
+                      }
+                      if (r == 2) deleteKey(row);
+                  }
+                  LinearLayout bottom = newRow();
+                  key(bottom, page == 0 ? "123" : "ABC", 1.6f, true, () -> { page = page == 0 ? 1 : 0; draw(); });
+                  key(bottom, "😊", 1.2f, true, () -> { page = 2; draw(); });
+                  key(bottom, "boşluq", 5f, false, () -> type(" "));
+                  key(bottom, ".", 1f, false, () -> type("."));
+                  key(bottom, "⏎", 1.8f, true, this::enter);
+              }
+
+              private LinearLayout newRow() {
+                  LinearLayout row = new LinearLayout(this);
+                  root.addView(row, new LinearLayout.LayoutParams(-1, dp(52)));
+                  return row;
+              }
+
+              private TextView key(LinearLayout row, String text, float weight, boolean special, Runnable action) {
+                  TextView k = new TextView(this);
+                  k.setText(text);
+                  k.setGravity(Gravity.CENTER);
+                  k.setTextColor(theme()[3]);
+                  k.setTextSize(text.length() > 2 ? 16 : 22);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(theme()[special ? 2 : 1]);
+                  bg.setCornerRadius(dp(6));
+                  k.setBackground(bg);
+                  k.setOnClickListener(v -> {
+                      buzz(v);
+                      action.run();
+                  });
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, weight);
+                  lp.setMargins(dp(2), dp(4), dp(2), dp(4));
+                  row.addView(k, lp);
+                  return k;
+              }
+
+              private void deleteKey(LinearLayout row) {
+                  TextView k = key(row, "⌫", 1.4f, true, () -> {});
+                  k.setOnTouchListener((v, e) -> {
+                      int a = e.getActionMasked();
+                      if (a == MotionEvent.ACTION_DOWN) {
+                          buzz(v);
+                          delete();
+                          handler.postDelayed(repeatDelete, 400);
+                      } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                          handler.removeCallbacks(repeatDelete);
+                      }
+                      return true;
+                  });
+              }
+
+              private void buzz(View v) {
+                  if (prefs.getBoolean("vib", true)) v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+              }
+
+              private void toggleShift() {
+                  long now = System.currentTimeMillis();
+                  if (caps) {
+                      caps = false;
+                      shift = false;
+                  } else if (shift && now - lastShift < 400) {
+                      caps = true;
+                  } else {
+                      shift = !shift;
+                  }
+                  lastShift = now;
+                  draw();
+              }
+
+              private void type(String s) {
+                  InputConnection c = getCurrentInputConnection();
+                  if (c != null) c.commitText(s, 1);
+                  if (shift && !caps) {
+                      shift = false;
+                      draw();
+                  }
+              }
+
+              private void delete() {
+                  sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+              }
+
+              private void enter() {
+                  InputConnection c = getCurrentInputConnection();
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  if (c == null) return;
+                  int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                  boolean noAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+                  if (!noAction && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                      c.performEditorAction(action);
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+                  }
+              }
+          }
+          SON_FAYL
+          mkdir -p app/src/main/java/az/sade/klaviatura
+          cat > app/src/main/java/az/sade/klaviatura/MainActivity.java <<'SON_FAYL'
+          package az.sade.klaviatura;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  final SharedPreferences p = getSharedPreferences("k", MODE_PRIVATE);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 48, 48, 48);
+
+                  button(box, "1. Klaviaturanı aktiv et", () ->
+                          startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)));
+                  button(box, "2. Bu klaviaturanı seç", () ->
+                          ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).showInputMethodPicker());
+
+                  label(box, "Tema");
+                  for (int i = 0; i < KeyboardService.THEME_NAMES.length; i++) {
+                      final int n = i;
+                      button(box, KeyboardService.THEME_NAMES[i], () -> {
+                          p.edit().putInt("theme", n).apply();
+                          Toast.makeText(this, "Tema seçildi", Toast.LENGTH_SHORT).show();
+                      });
+                  }
+
+                  Switch vib = new Switch(this);
+                  vib.setText("Vibrasiya");
+                  vib.setChecked(p.getBoolean("vib", true));
+                  vib.setOnCheckedChangeListener((v, on) -> p.edit().putBoolean("vib", on).apply());
+                  box.addView(vib);
+
+                  label(box, "Yoxlamaq üçün bura yaz:");
+                  box.addView(new EditText(this));
+
+                  ScrollView s = new ScrollView(this);
+                  s.setFitsSystemWindows(true);
+                  s.addView(box);
+                  setContentView(s);
+              }
+
+              private void button(LinearLayout box, String text, Runnable action) {
+                  Button btn = new Button(this);
+                  btn.setText(text);
+                  btn.setAllCaps(false);
+                  btn.setOnClickListener(v -> action.run());
+                  box.addView(btn);
+              }
+
+              private void label(LinearLayout box, String text) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(18);
+                  t.setPadding(0, 32, 0, 8);
+                  box.addView(t);
+              }
+          }
+          SON_FAYL
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/method.xml <<'SON_FAYL'
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"/>
+          SON_FAYL
+          cat > build.gradle <<'SON_FAYL'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          SON_FAYL
+          cat > settings.gradle <<'SON_FAYL'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Klaviatura"
+          include ':app'
+          SON_FAYL
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: klaviatura-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
